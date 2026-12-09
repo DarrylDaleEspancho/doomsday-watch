@@ -11,9 +11,12 @@ changes:
   * a new Director's Club showtime appears on any date
   * a Director's Club showtime that was SOLD OUT has seats again
 
+It also tells you when it could not read the page, and a manual run from the
+GitHub Actions tab always sends you a status message (handy as a test).
+
 Config (environment variables)
   MOVIE_URL    required  the Avengers: Doomsday page on the SM Cinema site
-  NTFY_TOPIC   required  your private ntfy topic (long random string)
+  NTFY_TOPIC   required  your private ntfy topic (just the name, not a link)
   CINEMA       optional  default "SM CDO Downtown Premier"
   FORMAT_TAG   optional  default "DIRECTORS CLUB"  (matched ignoring spaces/punctuation)
   STATE_FILE   optional  default "state.json"
@@ -27,17 +30,18 @@ import time
 import urllib.request
 from pathlib import Path
 
-MOVIE_URL = os.environ.get("MOVIE_URL", "")
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+MOVIE_URL = os.environ.get("MOVIE_URL", "").strip()
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip().rstrip("/").split("/")[-1]  # tolerates a pasted link
 CINEMA = os.environ.get("CINEMA", "SM CDO Downtown Premier")
 FORMAT_TAG = re.sub(r"[^A-Z]", "", os.environ.get("FORMAT_TAG", "DIRECTORS CLUB").upper())
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 WATCH_EVERY = int(os.environ.get("WATCH_EVERY", "0") or 0)
+MANUAL = os.environ.get("GITHUB_EVENT_NAME", "") == "workflow_dispatch"  # "Run workflow" button
 
 TIME_RE = re.compile(r"^(\d{1,2}:\d{2})\s*(AM|PM)\b(.*)$", re.I)
 
 # Finds the date tabs (text like "WED 16 DEC"), returns their labels, and marks
-# the one equal to `target` with data-dw="1" so Playwright can click it.
+# the one equal to `target` with data-dw="1" so Playwright can find it.
 JS_TABS = r"""
 (target) => {
   const re = /^(MON|TUE|WED|THU|FRI|SAT|SUN)\s+\d{1,2}\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)$/i;
@@ -51,6 +55,21 @@ JS_TABS = r"""
   const labels = hits.map(e => norm(e).toUpperCase());
   if (target) { const i = labels.indexOf(target); if (i >= 0) hits[i].setAttribute('data-dw', '1'); }
   return labels;
+}
+"""
+
+# For the debug files: what the date tab looks like and what is sitting on top of it.
+JS_DEBUG = r"""
+() => {
+  const tab = document.querySelector('[data-dw]') || document.querySelector('[class*="date-picker"]');
+  if (!tab) return 'no date tab found';
+  const r = tab.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  let strip = tab;
+  for (let i = 0; i < 6 && strip.parentElement; i++) strip = strip.parentElement;
+  return ['TAB: ' + tab.outerHTML.slice(0, 400),
+          'TOPMOST ELEMENT AT TAB CENTER: ' + (top ? top.outerHTML.slice(0, 400) : 'none'),
+          'DATE STRIP HTML:\n' + strip.outerHTML.slice(0, 30000)].join('\n\n');
 }
 """
 
@@ -127,12 +146,15 @@ def summary(snapshot):
 # Browser
 # --------------------------------------------------------------------------
 def accept_cookies(page):
-    try:
-        b = page.get_by_role("button", name=re.compile(r"^accept$", re.I))
-        if b.count():
-            b.first.click(timeout=3000)
-    except Exception:
-        pass
+    for loc in (page.get_by_role("button", name=re.compile(r"^accept$", re.I)),
+                page.get_by_text(re.compile(r"^\s*accept\s*$", re.I))):
+        try:
+            if loc.count():
+                loc.first.click(timeout=3000)
+                page.wait_for_timeout(500)
+                return
+        except Exception:
+            pass
 
 
 def ensure_cinema(page):
@@ -157,12 +179,43 @@ def ensure_cinema(page):
         print("cinema selection step failed:", e)
 
 
+def click_date(page, label, force_js):
+    """Select a date tab. Tries a normal click first; if something is covering
+    the tab, sends the click through the page's own code instead.
+    Returns True if the fallback had to be used."""
+    page.evaluate(JS_TABS, label)  # tags this tab with data-dw="1"
+    tab = page.locator('[data-dw="1"]').first
+    if not force_js:
+        try:
+            tab.evaluate("e => e.scrollIntoView({block: 'center', inline: 'center'})", timeout=3000)
+            tab.click(timeout=3000)
+            return False
+        except Exception:
+            pass
+    tab.dispatch_event("click", timeout=3000)
+    return True
+
+
+NEXT_SELECTORS = (
+    '[aria-label*="next" i]',
+    '[class*="date-picker"][class*="next" i]',
+    '[class*="date-picker"] [class*="next" i]',
+    'button:has-text("›")',
+    'text="›"',
+)
+
+
 def click_next(page):
-    for sel in ('[aria-label*="next" i]', 'button:has-text("›")', 'text="›"'):
+    for sel in NEXT_SELECTORS:
         loc = page.locator(sel)
-        if loc.count():
+        if not loc.count():
+            continue
+        try:
+            loc.first.click(timeout=2000)
+            return True
+        except Exception:
             try:
-                loc.first.click(timeout=2000)
+                loc.first.dispatch_event("click", timeout=2000)
                 return True
             except Exception:
                 continue
@@ -174,15 +227,17 @@ def save_debug(page):
         Path("debug").mkdir(exist_ok=True)
         page.screenshot(path="debug/page.png", full_page=True)
         Path("debug/page.txt").write_text(page.inner_text("body"), encoding="utf-8")
-    except Exception:
-        pass
+        Path("debug/dom.txt").write_text(str(page.evaluate(JS_DEBUG)), encoding="utf-8")
+    except Exception as e:
+        print("could not save debug files:", e)
 
 
 def fetch_schedule():
     from playwright.sync_api import sync_playwright
 
     snapshot = {}
-    paged = False  # did clicking the date strip's next-arrow work at least once?
+    paged = False      # did the next-arrow reveal more dates at least once?
+    force_js = False   # switch to script clicks once a normal click gets blocked
     with sync_playwright() as p:
         browser = p.chromium.launch()
         ctx = browser.new_context(
@@ -203,19 +258,24 @@ def fetch_schedule():
                 if not snapshot and not fresh:
                     raise ScheduleError("no date tabs found on the page")
                 for label in fresh:
-                    page.evaluate(JS_TABS, label)
-                    page.locator('[data-dw="1"]').first.click(timeout=5000)
-                    page.wait_for_timeout(1200)
+                    force_js = click_date(page, label, force_js) or force_js
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=4000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(700)
                     shows = parse_cinema_section(page.inner_text("body"), CINEMA)
                     if shows is None:
                         raise ScheduleError(f"cinema '{CINEMA}' not found on {label}")
                     snapshot[label] = shows
                 if not click_next(page):
                     break
-                paged = True
                 page.wait_for_timeout(700)
                 if not [l for l in page.evaluate(JS_TABS, None) if l not in snapshot]:
                     break
+                paged = True
+            if not paged and os.environ.get("GITHUB_EVENT_NAME", "") != "schedule":
+                save_debug(page)  # so we can see why the arrow found nothing new
         except Exception:
             save_debug(page)
             raise
@@ -252,27 +312,36 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def short_err(e):
+    lines = [l for l in str(e).strip().splitlines() if l.strip()]
+    return (lines[0] if lines else type(e).__name__)[:200]
+
+
 def run_once():
+    """Returns True if the page was read, False if it could not be."""
     state = load_state()
+    first_attempt = state.get("dates") is None and state.get("fail_streak", 0) == 0
     try:
         current, paged = fetch_schedule()
     except Exception as e:
         state["fail_streak"] = state.get("fail_streak", 0) + 1
         print("fetch failed:", e)
-        if state["fail_streak"] == 3:  # once, not every run
+        # tell you right away on a manual run or the very first try; otherwise once, after 3 misses
+        if MANUAL or first_attempt or state["fail_streak"] == 3:
             notify("Doomsday Watch can't read the page",
-                   f"3 failed checks in a row ({e}). Check the debug files.", "default")
+                   f"{short_err(e)}\nOpen the run on GitHub (Actions tab) and download the debug files.")
         save_state(state)
-        return
+        return False
 
     state["fail_streak"] = 0
     dates = list(current)
     coverage = f"Checked {len(dates)} dates: {dates[0].title()} to {dates[-1].title()}."
+    if not paged:
+        coverage += (" No later dates appeared after clicking the next arrow; if the site"
+                     " has more, the watcher cannot see them yet.")
     print(coverage)
-    if state["dates"] is None:
-        if not paged:
-            coverage += (" Could not page past the first set of dates; if the site shows"
-                         " later dates, the watcher cannot see them yet.")
+
+    if state.get("dates") is None:
         notify("Doomsday Watch is running", f"{CINEMA}\n{coverage}\n" + summary(current), "low")
     else:
         lines, important = diff(state["dates"], current)
@@ -281,8 +350,11 @@ def run_once():
                    "\n".join(lines), "high" if important else "default")
         else:
             print("no changes")
+            if MANUAL:
+                notify("Doomsday Watch: no changes", f"{coverage}\n" + summary(current), "low")
     state["dates"] = current
     save_state(state)
+    return True
 
 
 def main():
@@ -293,7 +365,8 @@ def main():
             run_once()
             time.sleep(WATCH_EVERY)
     else:
-        run_once()
+        ok = run_once()
+        sys.exit(0 if (ok or not MANUAL) else 1)  # red tick on a failed manual run
 
 
 if __name__ == "__main__":
