@@ -3,7 +3,7 @@ name: Doomsday Watch
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may run it a few minutes late)
+    - cron: "7-59/10 * * * *"  # every 10 minutes, offset from the top of the hour (GitHub may run it a few minutes late)
   workflow_dispatch:          # lets you run it by hand from the Actions tab
 
 permissions:
