@@ -1,4 +1,11 @@
 {
-  "dates": null,
-  "fail_streak": 20
+  "dates": {
+    "SAT 19 DEC": [],
+    "SUN 20 DEC": [],
+    "MON 21 DEC": [],
+    "TUE 22 DEC": [],
+    "WED 23 DEC": [],
+    "THU 24 DEC": []
+  },
+  "fail_streak": 0
 }
